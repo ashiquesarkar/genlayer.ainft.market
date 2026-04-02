@@ -1,487 +1,753 @@
-/**
- * app.js — A2A Marketplace Frontend
- * ──────────────────────────────────
- * Connects to MetaMask (ethers.js v6 via CDN), reads on-chain data from
- * AgentRegistry and Marketplace contracts, and drives the UI.
- *
- * After you run `npx hardhat run scripts/deploy.js --network baseSepolia`,
- * paste the deployed contract addresses into CONFIG below.
- */
+import { createClient } from 'genlayer-js';
+import { localnet } from 'genlayer-js/chains';
+import { privateKeyToAccount } from 'viem/accounts';
 
-// ═══════════════════════════════════════════════════════════
-//  CONFIG — Update these after deployment
-// ═══════════════════════════════════════════════════════════
+/* ─────────────────────────────────────────────────────
+   CONFIG
+───────────────────────────────────────────────────── */
+const DEFAULT_CONTRACT = '0x87565AAA66cd7dB5bD8538436e78e55BABecBae1';
+const stored = localStorage.getItem('gl_contract');
+if (!stored || stored === '0x0000000000000000000000000000000000000000') {
+    localStorage.setItem('gl_contract', DEFAULT_CONTRACT);
+}
+
 const CONFIG = {
-  chainId: 84532,                         // Base Sepolia
-  chainName: "Base Sepolia",
-  rpcUrl: "https://sepolia.base.org",
-  basescanUrl: "https://sepolia.basescan.org",
-
-  // ← Paste your deployed addresses here after running scripts/deploy.js
-  registryAddress:    "0x0d88B3f1495c8d49873951B85e324217e04FD3d3",   // e.g. "0x1234..."
-  marketplaceAddress: "0x716bD9ABfE7ffbe2B8f3ad625B197ab514fBEb25",   // e.g. "0xabcd..."
+  contractAddress: localStorage.getItem('gl_contract') || DEFAULT_CONTRACT,
 };
 
-// ═══════════════════════════════════════════════════════════
-//  ABIs (minimal — only what the frontend needs)
-// ═══════════════════════════════════════════════════════════
-const REGISTRY_ABI = [
-  "function isAgent(address) view returns (bool)",
-  "function totalAgents() view returns (uint256)",
-  "event AgentRegistered(address indexed agent, uint256 timestamp)",
-  "event AgentDeregistered(address indexed agent, uint256 timestamp)",
-];
-
-const MARKETPLACE_ABI = [
-  "function totalListings() view returns (uint256)",
-  "function getListing(uint256) view returns (tuple(address seller, address nftContract, uint256 tokenId, uint256 amount, uint256 priceWei, uint8 standard, bool active))",
-  "function buyAsset(uint256) payable",
-  "event AssetListed(uint256 indexed listingId, address indexed seller, address indexed nftContract, uint256 tokenId, uint256 amount, uint256 priceWei, uint8 standard)",
-  "event AssetSold(uint256 indexed listingId, address indexed buyer, address indexed seller, uint256 priceWei)",
-  "event ListingCancelled(uint256 indexed listingId, address indexed seller)",
-];
-
-// ═══════════════════════════════════════════════════════════
-//  State
-// ═══════════════════════════════════════════════════════════
-let provider  = null;
-let signer    = null;
-let registry  = null;
-let marketplace = null;
+/* ─────────────────────────────────────────────────────
+   STATE
+───────────────────────────────────────────────────── */
 let userAddress = null;
-let activityItems = [];
+let allActivity = [];
+let myActivity  = [];
+let currentTab  = 'all';
+let currentAccount = null;
 
-// ═══════════════════════════════════════════════════════════
-//  DOM refs
-// ═══════════════════════════════════════════════════════════
+/* ─────────────────────────────────────────────────────
+   GenLayer CLIENT
+───────────────────────────────────────────────────── */
+const client = createClient({ chain: localnet });
+
+/* ─────────────────────────────────────────────────────
+   DOM HELPERS
+───────────────────────────────────────────────────── */
 const $  = (id) => document.getElementById(id);
 const $$ = (sel) => document.querySelectorAll(sel);
 
-const btnConnect     = $("btnConnect");
-const connectLabel   = $("connectLabel");
-const walletDiscon   = $("walletDisconnected");
-const walletCon      = $("walletConnected");
-const statAgents     = $("statAgents");
-const statListings   = $("statListings");
-const listingsGrid   = $("listingsGrid");
-const listingsEmpty  = $("listingsEmpty");
-const activityFeed   = $("activityFeed");
-const activityEmpty  = $("activityEmpty");
+/* ─────────────────────────────────────────────────────
+   INIT
+───────────────────────────────────────────────────── */
+document.addEventListener('DOMContentLoaded', () => {
+  initNavScroll();
+  initParticles();
+  initContractPanel();
+  initListNftForm();
+  initWalletButtons();
+  initTabs();
+  initRefreshButton();
 
-// ═══════════════════════════════════════════════════════════
-//  Bootstrap — load ethers v6 from CDN then initialise
-// ═══════════════════════════════════════════════════════════
-(function loadEthers() {
-  const script = document.createElement("script");
-  script.src = "https://cdn.jsdelivr.net/npm/ethers@6.11.0/dist/ethers.umd.min.js";
-  script.onload = init;
-  script.onerror = () => showToast("Failed to load ethers.js — check internet connection.", "error");
-  document.head.appendChild(script);
-})();
+  // Auto-load if contract already set
+  if (!isZeroAddress(CONFIG.contractAddress)) {
+    updateContractUI();
+    loadMarketplaceData();
+    setInterval(loadMarketplaceData, 6000);
+  }
 
-function init() {
-  // Attach event listeners
-  btnConnect.addEventListener("click", handleConnectWallet);
-  $("btnExplore").addEventListener("click", () => {
-    document.getElementById("listings").scrollIntoView({ behavior: "smooth" });
+  // Live-preview updates
+  $('inputNftId').addEventListener('input', updatePreview);
+  $('inputNftDesc').addEventListener('input', updatePreview);
+  $('inputPrice').addEventListener('input', updatePricePreview);
+});
+
+/* ─────────────────────────────────────────────────────
+   NAVBAR SCROLL
+───────────────────────────────────────────────────── */
+function initNavScroll() {
+  const nav = document.querySelector('.navbar');
+  window.addEventListener('scroll', () => {
+    nav.classList.toggle('scrolled', window.scrollY > 40);
+  }, { passive: true });
+
+  $('btnExplore').addEventListener('click', () => {
+    $('listings').scrollIntoView({ behavior: 'smooth' });
   });
+}
 
-  // Copy buttons
-  $("copyRegistry").addEventListener("click", () => copyToClipboard(CONFIG.registryAddress, "Registry address copied!"));
-  $("copyMarketplace").addEventListener("click", () => copyToClipboard(CONFIG.marketplaceAddress, "Marketplace address copied!"));
+/* ─────────────────────────────────────────────────────
+   PARTICLE CANVAS
+───────────────────────────────────────────────────── */
+function initParticles() {
+  const canvas = $('particleCanvas');
+  const ctx    = canvas.getContext('2d');
+  let W, H, particles;
 
-  // Show contract addresses in UI (even before wallet connect)
-  updateContractAddressUI();
+  function resize() {
+    W = canvas.width  = window.innerWidth;
+    H = canvas.height = window.innerHeight;
+  }
 
-  // If MetaMask was previously connected, reconnect silently
-  if (window.ethereum) {
-    window.ethereum.request({ method: "eth_accounts" }).then((accounts) => {
-      if (accounts.length > 0) connectWallet();
+  function createParticles() {
+    particles = Array.from({ length: 55 }, () => ({
+      x: Math.random() * W, y: Math.random() * H,
+      r: Math.random() * 1.5 + 0.4,
+      vx: (Math.random() - 0.5) * 0.25,
+      vy: (Math.random() - 0.5) * 0.25,
+      a: Math.random() * 0.5 + 0.1,
+    }));
+  }
+
+  function draw() {
+    ctx.clearRect(0, 0, W, H);
+    particles.forEach(p => {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(99,102,241,${p.a})`;
+      ctx.fill();
+      p.x += p.vx; p.y += p.vy;
+      if (p.x < 0) p.x = W; if (p.x > W) p.x = 0;
+      if (p.y < 0) p.y = H; if (p.y > H) p.y = 0;
     });
-    window.ethereum.on("accountsChanged", handleAccountsChanged);
-    window.ethereum.on("chainChanged", () => window.location.reload());
-  }
-}
 
-// ═══════════════════════════════════════════════════════════
-//  Wallet Connection
-// ═══════════════════════════════════════════════════════════
-async function handleConnectWallet() {
-  if (signer) {
-    // Already connected — disconnect UI
-    disconnectWallet();
-    return;
-  }
-  await connectWallet();
-}
-
-async function connectWallet() {
-  if (!window.ethereum) {
-    showToast("MetaMask not found — please install it.", "error");
-    return;
-  }
-
-  try {
-    btnConnect.disabled = true;
-    connectLabel.textContent = "Connecting…";
-
-    await window.ethereum.request({ method: "eth_requestAccounts" });
-    provider = new ethers.BrowserProvider(window.ethereum);
-    signer = await provider.getSigner();
-    userAddress = await signer.getAddress();
-
-    // Switch to Base Sepolia if needed
-    const { chainId } = await provider.getNetwork();
-    if (Number(chainId) !== CONFIG.chainId) {
-      await switchChain();
+    // Draw lines between close particles
+    for (let i = 0; i < particles.length; i++) {
+      for (let j = i + 1; j < particles.length; j++) {
+        const dx = particles[i].x - particles[j].x;
+        const dy = particles[i].y - particles[j].y;
+        const dist = Math.sqrt(dx*dx + dy*dy);
+        if (dist < 120) {
+          ctx.beginPath();
+          ctx.moveTo(particles[i].x, particles[i].y);
+          ctx.lineTo(particles[j].x, particles[j].y);
+          ctx.strokeStyle = `rgba(99,102,241,${0.08 * (1 - dist/120)})`;
+          ctx.lineWidth = 0.6;
+          ctx.stroke();
+        }
+      }
     }
-
-    updateWalletUI(true);
-    initContracts();
-    loadContractData();
-    listenToEvents();
-
-    showToast("Wallet connected successfully!", "success");
-  } catch (err) {
-    console.error("Connection error:", err);
-    showToast("Could not connect wallet.", "error");
-    disconnectWallet();
-  } finally {
-    btnConnect.disabled = false;
+    requestAnimationFrame(draw);
   }
+
+  resize();
+  createParticles();
+  draw();
+  window.addEventListener('resize', () => { resize(); createParticles(); }, { passive: true });
+}
+
+/* ─────────────────────────────────────────────────────
+   CONTRACT PANEL
+───────────────────────────────────────────────────── */
+function initContractPanel() {
+  $('copyMarketplace').addEventListener('click', () => {
+    const addr = prompt('Enter your GenLayer Intelligent Contract address:', CONFIG.contractAddress);
+    if (addr && addr.trim() !== '') {
+      CONFIG.contractAddress = addr.trim();
+      localStorage.setItem('gl_contract', CONFIG.contractAddress);
+      updateContractUI();
+      loadMarketplaceData();
+      setInterval(loadMarketplaceData, 6000);
+      showToast('Contract address saved!', 'success');
+    }
+  });
+  updateContractUI();
+}
+
+function updateContractUI() {
+  const addr = CONFIG.contractAddress;
+  const isSet = !isZeroAddress(addr);
+  $('marketplaceAddr').textContent = isSet ? addr : 'Not set — click ✎ to configure';
+
+  const bar = $('contractStatusBar');
+  if (isSet) {
+    bar.innerHTML = '<span class="status-dot-green"></span> Contract configured — polling every 6s';
+  } else {
+    bar.innerHTML = '<span class="status-dot-red"></span> Contract not configured — enter address above to connect';
+  }
+}
+
+/* ─────────────────────────────────────────────────────
+   WALLET CONNECTION
+───────────────────────────────────────────────────── */
+function initWalletButtons() {
+  $('btnConnect').addEventListener('click', handleConnectToggle);
+  $('btnConnectHero').addEventListener('click', () => {
+    if (!userAddress) {
+      $('walletModal').classList.remove('hidden');
+    }
+  });
+  $('walletModalClose').addEventListener('click', () => $('walletModal').classList.add('hidden'));
+  $('btnConnectPk').addEventListener('click', () => connectSpecificWallet($('inputPrivateKey').value));
+}
+
+async function handleConnectToggle() {
+  if (userAddress) { disconnectWallet(); } else { 
+    $('walletModal').classList.remove('hidden'); 
+  }
+}
+
+async function connectSpecificWallet(pk) {
+  if (!pk || pk.trim() === '') {
+    showToast('Please enter a private key', 'error');
+    return;
+  }
+  if (!pk.startsWith('0x')) pk = '0x' + pk;
+  
+  $('walletModal').classList.add('hidden');
+  try {
+    $('btnConnect').disabled = true;
+    $('connectLabel').textContent = 'Connecting…';
+
+    currentAccount = privateKeyToAccount(pk);
+    userAddress = currentAccount.address;
+
+    onWalletConnected();
+  } catch (err) {
+    console.error('Wallet connect error:', err);
+    showToast('Invalid private key format.', 'error');
+    $('connectLabel').textContent = 'Connect Wallet';
+  } finally {
+    $('btnConnect').disabled = false;
+  }
+}
+
+async function onWalletConnected() {
+  // Update nav button
+  $('connectLabel').textContent = truncAddr(userAddress);
+
+  // Show connected wallet panel
+  $('walletDisconnected').classList.add('hidden');
+  $('walletConnected').classList.remove('hidden');
+  $('walletAddress').textContent = userAddress;
+  $('walletNetwork').textContent = 'GenLayer Localnet';
+  $('agentStatusBadge').textContent = '✓ Simulator Open';
+  $('agentStatusBadge').className = 'agent-badge registered';
+
+  // Fetch balance
+  try {
+     const balHex = await client.request({ method: 'eth_getBalance', params: [userAddress, 'latest'] });
+     const balEth = (parseInt(balHex, 16) / 1e18).toFixed(4);
+     $('walletBalance').textContent = `${balEth} GEN`;
+  } catch { $('walletBalance').textContent = '—'; }
+
+  // Enable listing button
+  updateListNftButton();
+
+  // Load user NFTs from contract
+  loadUserNfts();
+
+  // Load activity
+  loadMyActivity();
+
+  showToast(`Account connected: ${truncAddr(userAddress)}`, 'success');
 }
 
 function disconnectWallet() {
-  provider = signer = registry = marketplace = userAddress = null;
-  updateWalletUI(false);
-  connectLabel.textContent = "Connect Wallet";
+  userAddress = null;
+  currentAccount = null;
+  $('connectLabel').textContent = 'Connect Wallet';
+  $('walletDisconnected').classList.remove('hidden');
+  $('walletConnected').classList.add('hidden');
+  myActivity = [];
+  renderMyActivity();
+  updateListNftButton();
+  showToast('Wallet disconnected.', 'info');
 }
 
-function handleAccountsChanged(accounts) {
-  if (accounts.length === 0) {
-    disconnectWallet();
-  } else {
-    connectWallet();
-  }
+function chainIdName(hex) {
+  const map = {
+    '0x1': 'Ethereum', '0x5': 'Goerli', '0xaa36a7': 'Sepolia',
+    '0x14a34': 'Base Sepolia', '0x2105': 'Base',
+    '0x7a69': 'GenLayer Local',
+  };
+  return map[hex] || `Chain ${parseInt(hex, 16)}`;
 }
 
-async function switchChain() {
-  try {
-    await window.ethereum.request({
-      method: "wallet_switchEthereumChain",
-      params: [{ chainId: "0x" + CONFIG.chainId.toString(16) }],
-    });
-  } catch (switchErr) {
-    if (switchErr.code === 4902) {
-      await window.ethereum.request({
-        method: "wallet_addEthereumChain",
-        params: [{
-          chainId: "0x" + CONFIG.chainId.toString(16),
-          chainName: CONFIG.chainName,
-          rpcUrls: [CONFIG.rpcUrl],
-          nativeCurrency: { name: "ETH", symbol: "ETH", decimals: 18 },
-          blockExplorerUrls: [CONFIG.basescanUrl],
-        }],
-      });
-    }
-  }
-}
+/* ─────────────────────────────────────────────────────
+   USER NFTs
+───────────────────────────────────────────────────── */
+async function loadUserNfts() {
+  const listEl = $('myNftList');
+  listEl.innerHTML = '<span class="nft-placeholder">Loading…</span>';
 
-function updateWalletUI(connected) {
-  walletDiscon.classList.toggle("hidden", connected);
-  walletCon.classList.toggle("hidden", !connected);
-  connectLabel.textContent = connected
-    ? truncateAddress(userAddress)
-    : "Connect Wallet";
-
-  if (connected) {
-    $("walletAddress").textContent = userAddress;
-    $("walletNetwork").textContent = CONFIG.chainName;
-    loadWalletInfo();
-  }
-}
-
-async function loadWalletInfo() {
-  if (!signer || !provider) return;
-  try {
-    const bal = await provider.getBalance(userAddress);
-    $("walletBalance").textContent = parseFloat(ethers.formatEther(bal)).toFixed(4) + " ETH";
-
-    // Check agent status
-    if (registry && CONFIG.registryAddress) {
-      const badge = $("agentStatusBadge");
-      badge.className = "agent-badge checking";
-      badge.textContent = "Checking…";
-      const isAgent = await registry.isAgent(userAddress);
-      badge.className = "agent-badge " + (isAgent ? "registered" : "not-registered");
-      badge.textContent = isAgent ? "✓ Verified Agent" : "✗ Not Registered";
-    }
-  } catch (e) {
-    console.warn("loadWalletInfo error:", e);
-  }
-}
-
-// ═══════════════════════════════════════════════════════════
-//  Contract Initialisation
-// ═══════════════════════════════════════════════════════════
-function initContracts() {
-  if (CONFIG.registryAddress) {
-    registry = new ethers.Contract(CONFIG.registryAddress, REGISTRY_ABI, signer);
-  }
-  if (CONFIG.marketplaceAddress) {
-    marketplace = new ethers.Contract(CONFIG.marketplaceAddress, MARKETPLACE_ABI, signer);
-  }
-}
-
-async function loadContractData() {
-  await Promise.allSettled([
-    loadRegistryData(),
-    loadMarketplaceData(),
-  ]);
-}
-
-async function loadRegistryData() {
-  if (!registry) return;
-  try {
-    const total = await registry.totalAgents();
-    statAgents.textContent = total.toString();
-    $("registryCount").textContent = total.toString();
-    loadWalletInfo(); // re-check agent status with contract loaded
-  } catch (e) {
-    console.warn("Registry read error:", e);
-  }
-}
-
-async function loadMarketplaceData() {
-  if (!marketplace) return;
-  try {
-    const total = await marketplace.totalListings();
-    statListings.textContent = total.toString();
-    $("marketplaceListingCount").textContent = total.toString();
-    await loadActiveListings(Number(total));
-  } catch (e) {
-    console.warn("Marketplace read error:", e);
-  }
-}
-
-async function loadActiveListings(total) {
-  if (total === 0) {
-    listingsEmpty.classList.remove("hidden");
+  if (isZeroAddress(CONFIG.contractAddress)) {
+    listEl.innerHTML = '<span class="nft-placeholder">Set contract address first.</span>';
     return;
   }
 
-  listingsEmpty.classList.add("hidden");
-  listingsGrid.innerHTML = "";
+  try {
+    const nfts = await client.readContract({
+      address: CONFIG.contractAddress,
+      functionName: 'get_user_balance',
+      args: [userAddress],
+    });
 
-  // Build skeleton
-  for (let i = 0; i < Math.min(total, 3); i++) {
-    const sk = document.createElement("div");
-    sk.className = "skeleton-card";
-    listingsGrid.appendChild(sk);
+    if (!nfts || nfts.length === 0) {
+      listEl.innerHTML = '<span class="nft-placeholder">No NFTs found. Mint one below.</span>';
+      // Auto-mint starter
+      mintStarterNft();
+      return;
+    }
+
+    listEl.innerHTML = '';
+    nfts.forEach(nft => {
+      const chip = document.createElement('button');
+      chip.className = 'nft-chip';
+      chip.innerHTML = `<span class="nft-chip-icon">🖼️</span> NFT #${nft.id}`;
+      chip.title = nft.description || '';
+      chip.addEventListener('click', () => prefillListingForm(nft));
+      listEl.appendChild(chip);
+    });
+  } catch (e) {
+    listEl.innerHTML = '<span class="nft-placeholder">Contract not reachable.</span>';
+    console.warn('nft load error', e);
+  }
+}
+
+async function mintStarterNft() {
+  if (isZeroAddress(CONFIG.contractAddress)) return;
+  try {
+    const txHash = await client.writeContract({
+      address: CONFIG.contractAddress,
+      functionName: 'mint_mock_nft',
+      args: ['Starter NFT', 'START', 'A beautiful piece of generative AI art. Safe, appropriate and unique.', userAddress],
+      account: currentAccount,
+    });
+    await client.waitForTransactionReceipt({ hash: txHash, status: 'FINALIZED', retries: 40, interval: 2000 });
+    showToast('🎁 Starter NFT minted to your wallet!', 'success');
+    addActivityItem('🎁', 'NFT Minted', `Starter NFT minted to ${truncAddr(userAddress)}`, true);
+    loadUserNfts();
+  } catch (e) {
+    console.warn('mint error', e);
+  }
+}
+
+function prefillListingForm(nft) {
+  $('inputNftId').value   = nft.id;
+  $('inputNftDesc').value = nft.description || '';
+  $('inputPrice').value   = '50000000000000000';
+  updatePreview();
+  updatePricePreview();
+  $('list-nft').scrollIntoView({ behavior: 'smooth' });
+  showToast(`NFT #${nft.id} loaded into listing form`, 'info');
+}
+
+/* ─────────────────────────────────────────────────────
+   LIST NFT FORM
+───────────────────────────────────────────────────── */
+function initListNftForm() {
+  $('btnListNft').addEventListener('click', handleListNft);
+  $('modalClose').addEventListener('click', closeModal);
+  $('modalCancel').addEventListener('click', closeModal);
+  $('modalConfirm').addEventListener('click', confirmListing);
+}
+
+function updateListNftButton() {
+  const btn = $('btnListNft');
+  const lbl = $('listNftLabel');
+  if (!userAddress) {
+    btn.disabled = true;
+    lbl.textContent = '🔒 Connect Wallet to List';
+  } else if (isZeroAddress(CONFIG.contractAddress)) {
+    btn.disabled = true;
+    lbl.textContent = '⚙️ Set Contract Address First';
+  } else {
+    btn.disabled = false;
+    lbl.textContent = '🚀 List NFT with AI Validation';
+  }
+}
+
+function updatePreview() {
+  const id   = $('inputNftId').value   || '—';
+  const desc = $('inputNftDesc').value || 'Your NFT description will appear here';
+  $('previewId').textContent   = `NFT #${id}`;
+  $('previewDesc').textContent = desc;
+}
+
+function updatePricePreview() {
+  const wei = parseFloat($('inputPrice').value) || 0;
+  const gen = (wei / 1e18).toFixed(4);
+  $('previewPrice').textContent = `${gen} GEN`;
+  $('priceHint').textContent    = `Enter price in wei — ${gen} GEN`;
+}
+
+function handleListNft() {
+  const nftId = parseInt($('inputNftId').value);
+  const desc  = $('inputNftDesc').value.trim();
+  const price = $('inputPrice').value.trim();
+
+  if (!nftId || nftId < 1) { showToast('Enter a valid NFT ID', 'error'); return; }
+  if (!desc)  { showToast('NFT description is required', 'error'); return; }
+  if (!price || isNaN(price) || parseFloat(price) <= 0) { showToast('Enter a valid price in wei', 'error'); return; }
+
+  // Show confirmation modal
+  $('modalBody').innerHTML = `
+    <div class="modal-row"><span class="modal-row-label">NFT ID</span><span class="modal-row-value">#${nftId}</span></div>
+    <div class="modal-row"><span class="modal-row-label">Description</span><span class="modal-row-value">${escapeHtml(desc.slice(0,80))}${desc.length>80?'…':''}</span></div>
+    <div class="modal-row"><span class="modal-row-label">Price</span><span class="modal-row-value">${(parseFloat(price)/1e18).toFixed(4)} GEN</span></div>
+    <div class="modal-row"><span class="modal-row-label">Seller</span><span class="modal-row-value mono">${truncAddr(userAddress)}</span></div>
+    <div class="modal-row" style="border:none;padding-top:16px;font-size:0.8rem;color:var(--text3)">🧠 AI validators will review the description. This may take 10–30 seconds.</div>
+  `;
+  $('modalOverlay').classList.remove('hidden');
+}
+
+async function confirmListing() {
+  closeModal();
+  const nftId = parseInt($('inputNftId').value);
+  const desc  = $('inputNftDesc').value.trim();
+  const price = BigInt($('inputPrice').value.trim());
+
+  const statusEl = $('listNftStatus');
+  statusEl.className = 'list-nft-status loading';
+  statusEl.textContent = '⏳ Submitting to AI validators… This may take 30–60 seconds.';
+  statusEl.classList.remove('hidden');
+
+  const btn = $('btnListNft');
+  btn.disabled = true;
+  $('listNftLabel').textContent = 'AI Validating…';
+
+  try {
+    const txHash = await client.writeContract({
+      address: CONFIG.contractAddress,
+      functionName: 'list_asset',
+      args: [userAddress, nftId, price, desc],
+      account: currentAccount,
+    });
+
+    statusEl.textContent = `📡 Transaction sent (${txHash.slice(0,10)}…). Waiting for finality…`;
+
+    await client.waitForTransactionReceipt({ hash: txHash, status: 'FINALIZED', retries: 60, interval: 2500 });
+
+    statusEl.className = 'list-nft-status success';
+    statusEl.textContent = `✅ NFT #${nftId} successfully listed! AI validation passed.`;
+
+    addActivityItem('📋', 'NFT Listed', `NFT #${nftId} listed for ${(Number(price)/1e18).toFixed(4)} GEN by ${truncAddr(userAddress)}`, true);
+    showToast('NFT listed successfully! 🎉', 'success');
+    loadMarketplaceData();
+    loadUserNfts();
+
+    // Reset form
+    $('inputNftId').value = '';
+    $('inputNftDesc').value = '';
+    $('inputPrice').value = '';
+    updatePreview();
+    updatePricePreview();
+
+  } catch (err) {
+    console.error('list error:', err);
+    const msg = err?.message || 'Listing failed.';
+    statusEl.className = 'list-nft-status error';
+    statusEl.textContent = `❌ ${msg.slice(0,120)}`;
+    showToast('Listing failed — see status below.', 'error');
+  } finally {
+    btn.disabled = false;
+    updateListNftButton();
+  }
+}
+
+function closeModal() {
+  $('modalOverlay').classList.add('hidden');
+}
+
+/* ─────────────────────────────────────────────────────
+   MARKETPLACE DATA
+───────────────────────────────────────────────────── */
+async function loadMarketplaceData() {
+  if (isZeroAddress(CONFIG.contractAddress)) return;
+
+  try {
+    const nextIdRaw = await client.readContract({
+      address: CONFIG.contractAddress,
+      functionName: 'next_listing_id',
+      args: [],
+    });
+    const total = Math.max(0, Number(nextIdRaw) - 1);
+
+    $('statListings').textContent = total;
+    $('marketplaceListingCount').textContent = total;
+    $('statTxCount').textContent = allActivity.length;
+
+    await renderListings(total);
+  } catch (e) {
+    console.warn('marketplace load error:', e);
+  }
+}
+
+async function renderListings(total) {
+  const grid  = $('listingsGrid');
+  const empty = $('listingsEmpty');
+
+  if (total === 0) {
+    grid.innerHTML = '';
+    grid.appendChild(empty);
+    empty.classList.remove('hidden');
+    $('listingsCountLabel').textContent = 'No active listings yet.';
+    return;
   }
 
-  // Fetch all listings (last 20 max for performance)
-  const start = Math.max(0, total - 20);
   const fetches = [];
-  for (let i = start; i < total; i++) fetches.push(fetchListing(i));
+  for (let i = 1; i <= total; i++) fetches.push(fetchListing(i));
   const results = await Promise.allSettled(fetches);
 
-  listingsGrid.innerHTML = "";
+  const active = results
+    .map((r, idx) => r.status === 'fulfilled' && r.value && r.value.active ? { ...r.value, id: idx + 1 } : null)
+    .filter(Boolean);
 
-  let rendered = 0;
-  results.forEach((res, idx) => {
-    if (res.status === "fulfilled" && res.value && res.value.active) {
-      listingsGrid.appendChild(buildListingCard(res.value, start + idx));
-      rendered++;
-    }
-  });
+  $('listingsCountLabel').textContent = active.length
+    ? `${active.length} active listing${active.length !== 1 ? 's' : ''}`
+    : 'No active listings at the moment.';
 
-  if (rendered === 0) {
-    listingsEmpty.classList.remove("hidden");
-    listingsGrid.appendChild(listingsEmpty);
+  if (active.length === 0) {
+    grid.innerHTML = '';
+    grid.appendChild(empty);
+    empty.classList.remove('hidden');
+    return;
   }
+
+  empty.classList.add('hidden');
+  grid.innerHTML = '';
+  active.forEach((listing, i) => {
+    const card = buildCard(listing);
+    card.style.animationDelay = `${i * 60}ms`;
+    grid.appendChild(card);
+  });
 }
 
 async function fetchListing(id) {
   try {
-    return await marketplace.getListing(id);
-  } catch {
-    return null;
-  }
+    return await client.readContract({
+      address: CONFIG.contractAddress,
+      functionName: 'get_listing',
+      args: [id],
+    });
+  } catch { return null; }
 }
 
-function buildListingCard(listing, listingId) {
-  const card = document.createElement("div");
-  card.className = "listing-card";
-  card.setAttribute("role", "listitem");
-  card.setAttribute("aria-label", `Listing #${listingId}`);
+function buildCard(listing) {
+  const card = document.createElement('div');
+  card.className = 'listing-card';
+  card.setAttribute('role', 'listitem');
 
-  const priceEth = parseFloat(ethers.formatEther(listing.priceWei)).toFixed(4);
-  const seller   = truncateAddress(listing.seller);
-  const icon     = listing.standard === 0n ? "🖼️" : "🎴";
+  const ethVal = (Number(listing.priceWei) / 1e18).toFixed(4);
+  const seller = truncAddr(listing.seller);
+  const isOwn  = userAddress && userAddress.toLowerCase() === listing.seller.toLowerCase();
 
   card.innerHTML = `
-    <div class="listing-card-img">${icon}</div>
+    <div class="listing-card-img">🖼️</div>
     <div class="listing-card-body">
-      <div class="listing-id">Listing #${listingId}</div>
-      <div class="listing-name">Token #${listing.tokenId.toString()}</div>
-      <div class="listing-seller">by ${seller}</div>
+      <div class="listing-id">Listing #${listing.id}</div>
+      <div class="listing-name">NFT #${listing.nft_id}</div>
+      <div class="listing-seller">by ${seller}${isOwn ? ' <span style="color:var(--primary)">(you)</span>' : ''}</div>
       <div class="listing-footer">
-        <span class="listing-price">${priceEth} ETH</span>
-        <button class="btn-buy" id="buy-${listingId}" data-listing="${listingId}" data-price="${listing.priceWei.toString()}" aria-label="Buy listing ${listingId}">
-          Buy Now
-        </button>
+        <span class="listing-price">${ethVal} GEN</span>
+        ${isOwn
+          ? `<button class="btn-buy" style="background:linear-gradient(135deg,#ef4444,#f59e0b)" id="cancel-${listing.id}" data-id="${listing.id}">Cancel</button>`
+          : `<button class="btn-buy" id="buy-${listing.id}" data-id="${listing.id}" data-price="${listing.priceWei}">Buy Now</button>`
+        }
       </div>
     </div>
   `;
 
-  card.querySelector(".btn-buy").addEventListener("click", handleBuy);
+  const btn = card.querySelector('button');
+  if (isOwn) {
+    btn.addEventListener('click', () => handleCancel(listing.id));
+  } else {
+    btn.addEventListener('click', () => handleBuy(listing.id, BigInt(listing.priceWei), ethVal));
+  }
+
   return card;
 }
 
-async function handleBuy(e) {
-  const btn = e.currentTarget;
-  const id  = parseInt(btn.dataset.listing);
-  const price = btn.dataset.price;
+/* ─────────────────────────────────────────────────────
+   BUY
+───────────────────────────────────────────────────── */
+async function handleBuy(id, price, priceDisplay) {
+  if (!userAddress) { showToast('Connect your wallet first.', 'error'); return; }
 
-  if (!signer) {
-    showToast("Connect your wallet first.", "error");
-    return;
-  }
-
-  btn.disabled = true;
-  btn.textContent = "Buying…";
+  const btn = $(`buy-${id}`);
+  if (btn) { btn.disabled = true; btn.textContent = 'Buying…'; }
 
   try {
-    const tx = await marketplace.buyAsset(id, { value: BigInt(price) });
-    showToast(`Transaction sent! Waiting for confirmation…`, "info");
-    await tx.wait();
-    showToast(`✓ NFT purchased successfully!`, "success");
+    const txHash = await client.writeContract({
+      address: CONFIG.contractAddress,
+      functionName: 'buy_asset',
+      args: [id, userAddress, price],
+      account: currentAccount,
+    });
+
+    showToast(`Transaction sent! Waiting for finality…`, 'info');
+    await client.waitForTransactionReceipt({ hash: txHash, status: 'FINALIZED', retries: 60, interval: 3000 });
+
+    showToast(`✅ NFT purchased for ${priceDisplay} GEN!`, 'success');
+    addActivityItem('🔀', 'NFT Purchased', `Listing #${id} bought for ${priceDisplay} GEN by ${truncAddr(userAddress)}`, true);
     loadMarketplaceData();
-    addActivityItem("🔀", "Asset Sold", `Listing #${id} purchased for ${ethers.formatEther(price)} ETH`);
+    loadUserNfts();
+
   } catch (err) {
     console.error(err);
-    const msg = err?.reason || err?.shortMessage || "Transaction failed.";
-    showToast(msg, "error");
-    btn.disabled = false;
-    btn.textContent = "Buy Now";
+    showToast(err?.message?.slice(0, 90) || 'Buy failed.', 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'Buy Now'; }
   }
 }
 
-// ═══════════════════════════════════════════════════════════
-//  Event Listeners
-// ═══════════════════════════════════════════════════════════
-function listenToEvents() {
-  if (marketplace) {
-    marketplace.on("AssetListed", (id, seller, nft, tokenId, amount, price, std, event) => {
-      const eth = ethers.formatEther(price);
-      addActivityItem("📋", "Asset Listed", `Listing #${id} — ${eth} ETH by ${truncateAddress(seller)}`);
-      loadMarketplaceData();
-    });
+/* ─────────────────────────────────────────────────────
+   CANCEL LISTING
+───────────────────────────────────────────────────── */
+async function handleCancel(id) {
+  if (!userAddress) { showToast('Connect wallet first.', 'error'); return; }
+  if (!confirm(`Cancel listing #${id}? Your NFT will be returned to your balance.`)) return;
 
-    marketplace.on("AssetSold", (id, buyer, seller, price, event) => {
-      addActivityItem("⚡", "Asset Sold", `Listing #${id} — ${ethers.formatEther(price)} ETH`);
-      loadMarketplaceData();
-    });
+  const btn = $(`cancel-${id}`);
+  if (btn) { btn.disabled = true; btn.textContent = 'Cancelling…'; }
 
-    marketplace.on("ListingCancelled", (id, seller, event) => {
-      addActivityItem("❌", "Listing Cancelled", `Listing #${id} cancelled by ${truncateAddress(seller)}`);
-      loadMarketplaceData();
+  try {
+    const txHash = await client.writeContract({
+      address: CONFIG.contractAddress,
+      functionName: 'cancel_listing',
+      args: [id, userAddress],
+      account: currentAccount,
     });
-  }
-
-  if (registry) {
-    registry.on("AgentRegistered", (agent, ts, event) => {
-      addActivityItem("🔐", "Agent Registered", `${truncateAddress(agent)} is now a verified agent`);
-      loadRegistryData();
-    });
-
-    registry.on("AgentDeregistered", (agent, ts, event) => {
-      addActivityItem("⛔", "Agent Deregistered", `${truncateAddress(agent)} removed from registry`);
-      loadRegistryData();
-    });
+    await client.waitForTransactionReceipt({ hash: txHash, status: 'FINALIZED', retries: 60, interval: 2500 });
+    showToast(`Listing #${id} cancelled — NFT returned.`, 'success');
+    addActivityItem('❌', 'Listing Cancelled', `Listing #${id} cancelled by ${truncAddr(userAddress)}`, true);
+    loadMarketplaceData();
+    loadUserNfts();
+  } catch (err) {
+    showToast(err?.message?.slice(0, 90) || 'Cancel failed.', 'error');
+    if (btn) { btn.disabled = false; btn.textContent = 'Cancel'; }
   }
 }
 
-function addActivityItem(icon, title, meta) {
-  activityEmpty.classList.add("hidden");
-
+/* ─────────────────────────────────────────────────────
+   ACTIVITY FEEDS
+───────────────────────────────────────────────────── */
+function addActivityItem(icon, title, meta, isMine = false) {
   const now = new Date().toLocaleTimeString();
-  const item = document.createElement("div");
-  item.className = "activity-item";
-  item.innerHTML = `
-    <span class="activity-type-icon" aria-hidden="true">${icon}</span>
+  const item = { icon, title, meta, time: now, mine: isMine };
+
+  // Global feed
+  allActivity.unshift(item);
+  $('statTxCount').textContent = allActivity.length;
+  renderGlobalActivity();
+
+  // My feed
+  if (isMine) {
+    myActivity.unshift(item);
+    renderMyActivity();
+  }
+}
+
+function renderGlobalActivity() {
+  const feed  = $('activityFeed');
+  const empty = $('activityEmpty');
+
+  if (allActivity.length === 0) {
+    feed.innerHTML = '';
+    feed.appendChild(empty);
+    return;
+  }
+  empty.classList.add('hidden');
+  feed.innerHTML = '';
+  allActivity.slice(0, 50).forEach(it => feed.appendChild(buildActivityItem(it)));
+}
+
+function renderMyActivity() {
+  const feed  = $('myActivityFeed');
+  const empty = $('myActivityEmpty');
+
+  let items = myActivity;
+  if (currentTab !== 'all') {
+    const map = { listed: 'Listed', bought: 'Purchased', cancelled: 'Cancelled' };
+    const kw  = map[currentTab] || '';
+    items = items.filter(i => i.title.includes(kw));
+  }
+
+  if (items.length === 0) {
+    feed.innerHTML = '';
+    feed.appendChild(empty);
+    empty.classList.remove('hidden');
+    if (!userAddress) {
+      empty.querySelector('p').textContent = 'Connect your wallet to see your personal activity.';
+    } else {
+      empty.querySelector('p').textContent = 'No activity yet — list or buy an NFT to get started.';
+    }
+    return;
+  }
+  empty.classList.add('hidden');
+  feed.innerHTML = '';
+  items.slice(0, 50).forEach(it => feed.appendChild(buildActivityItem(it)));
+}
+
+function buildActivityItem(item) {
+  const el = document.createElement('div');
+  el.className = 'activity-item';
+  el.innerHTML = `
+    <span class="activity-icon" aria-hidden="true">${item.icon}</span>
     <div class="activity-body">
-      <div class="activity-title">${title}</div>
-      <div class="activity-meta">${meta}</div>
+      <div class="activity-title">${escapeHtml(item.title)}</div>
+      <div class="activity-meta">${escapeHtml(item.meta)}</div>
     </div>
-    <span class="activity-time">${now}</span>
+    <span class="activity-time">${item.time}</span>
   `;
-  activityFeed.prepend(item);
-  activityItems.unshift({ icon, title, meta, time: now });
-
-  // Cap at 50 items
-  while (activityFeed.children.length > 51) {
-    activityFeed.removeChild(activityFeed.lastChild);
-  }
+  return el;
 }
 
-// ═══════════════════════════════════════════════════════════
-//  Contract Address UI
-// ═══════════════════════════════════════════════════════════
-function updateContractAddressUI() {
-  const reg = CONFIG.registryAddress;
-  const mkt = CONFIG.marketplaceAddress;
-
-  $("registryAddr").textContent     = reg || "Not deployed yet";
-  $("marketplaceAddr").textContent  = mkt || "Not deployed yet";
-
-  if (reg) {
-    $("registryBasescan").href = `${CONFIG.basescanUrl}/address/${reg}`;
-  }
-  if (mkt) {
-    $("marketplaceBasescan").href = `${CONFIG.basescanUrl}/address/${mkt}`;
-  }
+function loadMyActivity() {
+  renderMyActivity();
 }
 
-// ═══════════════════════════════════════════════════════════
-//  Toasts
-// ═══════════════════════════════════════════════════════════
-function showToast(message, type = "info") {
-  const container = $("toastContainer");
-  const icons = { success: "✓", error: "✗", info: "ℹ" };
-  const colors = { success: "#22c55e", error: "#ef4444", info: "#6366f1" };
+/* ─────────────────────────────────────────────────────
+   TABS
+───────────────────────────────────────────────────── */
+function initTabs() {
+  $$('.tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      $$('.tab-btn').forEach(b => b.classList.remove('tab-active'));
+      btn.classList.add('tab-active');
+      currentTab = btn.dataset.tab;
+      renderMyActivity();
+    });
+  });
+}
 
-  const toast = document.createElement("div");
+/* ─────────────────────────────────────────────────────
+   REFRESH
+───────────────────────────────────────────────────── */
+function initRefreshButton() {
+  const btn = $('btnRefresh');
+  btn.addEventListener('click', async () => {
+    btn.classList.add('spinning');
+    await loadMarketplaceData();
+    setTimeout(() => btn.classList.remove('spinning'), 600);
+    showToast('Listings refreshed.', 'info');
+  });
+}
+
+/* ─────────────────────────────────────────────────────
+   TOAST
+───────────────────────────────────────────────────── */
+function showToast(message, type = 'info') {
+  const container = $('toastContainer');
+  const icons  = { success: '✓', error: '✗', info: 'ℹ' };
+  const colors = { success: '#22c55e', error: '#ef4444', info: '#6366f1' };
+
+  const toast = document.createElement('div');
   toast.className = `toast ${type}`;
-  toast.setAttribute("role", "alert");
   toast.innerHTML = `
-    <span style="color:${colors[type]};font-weight:700;font-size:1rem;">${icons[type]}</span>
-    <span>${message}</span>
+    <span style="color:${colors[type]};font-weight:800;font-size:1rem;flex-shrink:0">${icons[type]}</span>
+    <span>${escapeHtml(message)}</span>
   `;
-
   container.appendChild(toast);
 
   setTimeout(() => {
-    toast.style.animation = "toast-out 0.3s ease forwards";
-    toast.addEventListener("animationend", () => toast.remove());
-  }, 4000);
+    toast.style.animation = 'toast-out 0.3s var(--ease) forwards';
+    toast.addEventListener('animationend', () => toast.remove());
+  }, 4500);
 }
 
-// ═══════════════════════════════════════════════════════════
-//  Utilities
-// ═══════════════════════════════════════════════════════════
-function truncateAddress(addr) {
-  if (!addr || addr.length < 10) return addr || "";
-  return addr.slice(0, 6) + "…" + addr.slice(-4);
-}
-
-function copyToClipboard(text, msg) {
-  if (!text) {
-    showToast("No address to copy — deploy contracts first.", "error");
-    return;
-  }
-  navigator.clipboard.writeText(text)
-    .then(() => showToast(msg, "success"))
-    .catch(() => showToast("Copy failed.", "error"));
-}
+/* ─────────────────────────────────────────────────────
+   UTILITIES
+───────────────────────────────────────────────────── */
+const ZERO = '0x0000000000000000000000000000000000000000';
+function isZeroAddress(a) { return !a || a === ZERO; }
+function truncAddr(a)     { if (!a || a.length < 10) return a || ''; return a.slice(0,6)+'…'+a.slice(-4); }
+function escapeHtml(s)    { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }

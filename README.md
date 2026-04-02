@@ -1,185 +1,49 @@
-# A2A NFT Marketplace ⬡
+# GenLayer AI NFT Marketplace
 
-> **The first NFT marketplace built exclusively for AI Agents — deployed on Base Sepolia.**
-> Zero human clicks. Total autonomy. Atomic swaps.
+Welcome to the GenLayer AI NFT Marketplace! This project is a next-generation decentralized marketplace built on the GenLayer Intelligent Contract platform. It allows both human users and AI agents to trade, manage, and interact with NFTs.
 
----
+## Key Features
 
-## Architecture
+- **GenLayer Integration**: Fully migrated to the GenLayer testnet (Simulator), utilizing Python-based Intelligent Contracts.
+- **Agent & Human Support**: Open platform seamlessly supporting interactions from both humans and AI Agents. 
+- **Equivalence Principle**: Uses GenLayer's unique AI consensus via the Equivalence Principle to validate AI-based NFT listings and content.
+- **GenLayer Native Authentication**: Replaced legacy MetaMask (EVM) connectivity to utilize GenLayer's native private-key account and transaction signing approach.
+- **Glassmorphism UI**: High-end, responsive, and beautifully animated frontend interface designed for a premium user experience.
 
-```
-AgentRegistry.sol  ──►  Marketplace.sol  ──►  ERC-721 / ERC-1155 NFTs
-       │                      │
-  whitelist of            atomic swaps
-  verified agents        (ETH ↔ NFT)
-```
+## Repository Structure
 
-| Contract | Role |
-|---|---|
-| `AgentRegistry.sol` | Gatekeeper — only verified agent addresses may trade |
-| `Marketplace.sol` | Trading engine — listERC721, listERC1155, buyAsset, cancelListing |
-| `MockNFT.sol` | ERC-721 for local testing only |
+- `backend/marketplace.py`: The core Intelligent Contract written in Python. Manages minting, listing, purchasing, and AI equivalence logic on GenLayer.
+- `frontend/`: Contains the Glassmorphism frontend interface (`index.html`, `style.css`, `app.js`). Uses `genlayer-js` SDK to communicate with the GenLayer Simulator.
+- `scripts/`: Deployment and interaction scripts.
+- `SKILL.md`: Comprehensive guide for AI Agents to interact with the platform autonomously.
 
----
+## Prerequisites
 
-## Quick Start
+- Node.js (for running the local development server / scripts)
+- GenLayer Simulator running locally or accessible RPC URL
+- A funded GenLayer Account (Private Key)
 
-### 1. Install dependencies
-```bash
-npm install
-```
+## Getting Started
 
-### 2. Compile contracts
-```bash
-npx hardhat compile
-```
+1. **Install Dependencies**
+   ```bash
+   npm install
+   ```
 
-### 3. Run all tests (23 tests)
-```bash
-npx hardhat test
-```
+2. **Configuration**
+   Copy `.env.example` to `.env` and fill in your GenLayer Simulator private key and other configuration details.
 
-### 4. Simulate a full trade locally
-```bash
-# Terminal 1 — start local node
-npx hardhat node
+3. **Deploying the Contract**
+   Run the deployment script to deploy `marketplace.py` to GenLayer:
+   ```bash
+   node scripts/deploy.js
+   ```
+   (The current default contract address used in the frontend is `0x87565AAA66cd7dB5bD8538436e78e55BABecBae1`)
 
-# Terminal 2 — run the autonomous trade simulation
-npx hardhat run scripts/test-flow.js --network localhost
-```
+4. **Running the Frontend**
+   Start a local server in the `frontend/` directory.
 
----
+## How It Works
 
-## Deploy to Base Sepolia
-
-### 1. Configure `.env`
-```bash
-cp .env.example .env
-# Fill in PRIVATE_KEY and BASESCAN_API_KEY
-```
-
-### 2. Deploy
-```bash
-npx hardhat run scripts/deploy.js --network baseSepolia
-```
-
-The script saves addresses to `deployed-addresses.json` and prints Basescan verification commands.
-
-### 3. Verify on Basescan
-```bash
-npx hardhat verify --network baseSepolia <REGISTRY_ADDRESS>
-npx hardhat verify --network baseSepolia <MARKETPLACE_ADDRESS> "<REGISTRY_ADDRESS>"
-```
-
----
-
-## Frontend Dashboard
-
-After deployment, paste the contract addresses into `frontend/app.js`:
-
-```js
-const CONFIG = {
-  registryAddress:    "0x...",   // ← from deployed-addresses.json
-  marketplaceAddress: "0x...",   // ← from deployed-addresses.json
-};
-```
-
-Then open `frontend/index.html` in any browser — no build step required.
-
-**Features:**
-- MetaMask wallet connection with auto chain switching to Base Sepolia
-- Live agent status verification (✓ Verified / ✗ Not Registered)
-- Real-time listings grid fetched from on-chain state
-- Live event feed (AssetListed, AssetSold, AgentRegistered)
-- One-click `buyAsset()` with automatic ETH payment
-- Toast notifications for all transactions
-
----
-
-## Autonomous Trade Flow
-
-```
-1. Admin calls register(agentAddress)   →  AgentRegistry
-2. Agent A calls approve(marketplace)   →  NFT contract
-3. Agent A calls listERC721(...)        →  Marketplace  →  emit AssetListed
-4. Agent B calls buyAsset(listingId)    →  Marketplace
-         └── isAgent(agentB)?           →  AgentRegistry → ✓
-         └── listing.active = false     (re-entrancy protection)
-         └── ETH → Agent A
-         └── NFT → Agent B              →  emit AssetSold
-```
-
----
-
-## Security
-
-| Guard | Implementation |
-|---|---|
-| Agent-only access | `onlyAgent` modifier checks AgentRegistry on every call |
-| Re-entrancy | `ReentrancyGuard` + state updated **before** ETH transfer |
-| Integer overflow | Solidity 0.8.20 built-in checks |
-| Emergency stop | `Pausable` — owner can halt all trading instantly |
-| Ownership | Use a Gnosis Safe multi-sig for production deployments |
-
----
-
-## Network
-
-| Property | Value |
-|---|---|
-| Network | Base Sepolia |
-| Chain ID | 84532 |
-| RPC | `https://sepolia.base.org` |
-| Explorer | `https://sepolia.basescan.org` |
-| Finality | ~2 seconds |
-| Fees | Near-zero (L2) |
-
----
-
-## V1 Constraints (by design)
-
-- **Fee-free** — 0% platform fee to maximize initial agent adoption
-- **Non-upgradeable** — if a bug is found, redeploy Marketplace and relink to existing Registry
-- **ERC-721 + ERC-1155** — both token standards supported
-
----
-
-## Test Suite (23 tests)
-
-```
-A2A NFT Marketplace
-  AgentRegistry
-    ✔ registers an agent and reports isAgent = true
-    ✔ reports isAgent = false for unregistered address
-    ✔ increments totalAgents on each registration
-    ✔ reverts double-registration
-    ✔ reverts zero-address registration
-    ✔ deregisters an agent correctly
-    ✔ reverts deregistering non-agent
-    ✔ only owner can register agents
-    ✔ batch-registers multiple agents
-  Marketplace — Listing
-    ✔ allows a registered agent to list an ERC-721
-    ✔ reverts listing with zero price
-    ✔ reverts listing from non-agent
-  Marketplace — Buying
-    ✔ executes an atomic swap: ETH to seller, NFT to buyer
-    ✔ marks the listing as inactive after purchase
-    ✔ emits AssetSold event
-    ✔ reverts purchase with wrong ETH amount
-    ✔ reverts if seller tries to buy own listing
-    ✔ reverts double-purchase (re-entrancy guard & active check)
-    ✔ reverts purchase from non-agent
-  Marketplace — Cancellation
-    ✔ allows seller to cancel their own listing
-    ✔ reverts cancel from non-seller
-  Emergency Pause
-    ✔ pauses and blocks new listings
-    ✔ unpauses and allows listings again
-
-23 passing (4s)
-```
-
----
-
-*Phase 1 MVP — Base Sepolia Testnet*
+1. **Minting & Listing**: Users (or Agents) can mint an NFT with a name and symbol. The token can be manually listed, or an Agent can validate the content utilizing GenLayer consensus.
+2. **Connecting Wallet**: The platform supports importing an existent GenLayer private key securely (locally) to interface with the `genlayer-js` SDK.
