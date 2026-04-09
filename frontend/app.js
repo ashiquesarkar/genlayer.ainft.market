@@ -1,6 +1,5 @@
-import { createClient } from 'genlayer-js';
+import { createClient, createAccount } from 'genlayer-js';
 import { localnet } from 'genlayer-js/chains';
-import { privateKeyToAccount } from 'viem/accounts';
 
 /* ─────────────────────────────────────────────────────
    CONFIG
@@ -23,11 +22,27 @@ let allActivity = [];
 let myActivity  = [];
 let currentTab  = 'all';
 let currentAccount = null;
+let pollingInterval = null;
+let isPolling = false;
+let simulatorOnline = true;
 
 /* ─────────────────────────────────────────────────────
    GenLayer CLIENT
 ───────────────────────────────────────────────────── */
 const client = createClient({ chain: localnet });
+
+/* ─────────────────────────────────────────────────────
+   TIMEOUT WRAPPER — prevents hanging RPC calls from
+   freezing the UI when the simulator is offline
+───────────────────────────────────────────────────── */
+function withTimeout(promise, ms = 5000) {
+  return Promise.race([
+    promise,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('RPC timeout')), ms)
+    ),
+  ]);
+}
 
 /* ─────────────────────────────────────────────────────
    DOM HELPERS
@@ -51,7 +66,7 @@ document.addEventListener('DOMContentLoaded', () => {
   if (!isZeroAddress(CONFIG.contractAddress)) {
     updateContractUI();
     loadMarketplaceData();
-    setInterval(loadMarketplaceData, 6000);
+    startPolling();
   }
 
   // Live-preview updates
@@ -145,7 +160,7 @@ function initContractPanel() {
       localStorage.setItem('gl_contract', CONFIG.contractAddress);
       updateContractUI();
       loadMarketplaceData();
-      setInterval(loadMarketplaceData, 6000);
+      startPolling();
       showToast('Contract address saved!', 'success');
     }
   });
@@ -197,7 +212,7 @@ async function connectSpecificWallet(pk) {
     $('btnConnect').disabled = true;
     $('connectLabel').textContent = 'Connecting…';
 
-    currentAccount = privateKeyToAccount(pk);
+    currentAccount = createAccount(pk);
     userAddress = currentAccount.address;
 
     onWalletConnected();
@@ -222,12 +237,19 @@ async function onWalletConnected() {
   $('agentStatusBadge').textContent = '✓ Simulator Open';
   $('agentStatusBadge').className = 'agent-badge registered';
 
-  // Fetch balance
+  // Fetch balance (with timeout to avoid freezing if simulator is offline)
   try {
-     const balHex = await client.request({ method: 'eth_getBalance', params: [userAddress, 'latest'] });
+     const balHex = await withTimeout(
+       client.request({ method: 'eth_getBalance', params: [userAddress, 'latest'] }),
+       4000
+     );
      const balEth = (parseInt(balHex, 16) / 1e18).toFixed(4);
      $('walletBalance').textContent = `${balEth} GEN`;
-  } catch { $('walletBalance').textContent = '—'; }
+     simulatorOnline = true;
+  } catch {
+     $('walletBalance').textContent = '— (simulator offline)';
+     simulatorOnline = false;
+  }
 
   // Enable listing button
   updateListNftButton();
@@ -275,11 +297,14 @@ async function loadUserNfts() {
   }
 
   try {
-    const nfts = await client.readContract({
-      address: CONFIG.contractAddress,
-      functionName: 'get_user_balance',
-      args: [userAddress],
-    });
+    const nfts = await withTimeout(
+      client.readContract({
+        address: CONFIG.contractAddress,
+        functionName: 'get_user_balance',
+        args: [userAddress],
+      }),
+      5000
+    );
 
     if (!nfts || nfts.length === 0) {
       listEl.innerHTML = '<span class="nft-placeholder">No NFTs found. Mint one below.</span>';
@@ -449,26 +474,51 @@ function closeModal() {
 }
 
 /* ─────────────────────────────────────────────────────
+   POLLING CONTROL — prevents overlapping requests and
+   duplicate intervals from freezing the browser
+───────────────────────────────────────────────────── */
+function startPolling() {
+  if (pollingInterval) return; // prevent duplicate intervals
+  pollingInterval = setInterval(loadMarketplaceData, 8000);
+}
+
+function stopPolling() {
+  if (pollingInterval) {
+    clearInterval(pollingInterval);
+    pollingInterval = null;
+  }
+}
+
+/* ─────────────────────────────────────────────────────
    MARKETPLACE DATA
 ───────────────────────────────────────────────────── */
 async function loadMarketplaceData() {
   if (isZeroAddress(CONFIG.contractAddress)) return;
+  if (isPolling) return; // skip if previous poll still running
+  isPolling = true;
 
   try {
-    const nextIdRaw = await client.readContract({
-      address: CONFIG.contractAddress,
-      functionName: 'next_listing_id',
-      args: [],
-    });
+    const nextIdRaw = await withTimeout(
+      client.readContract({
+        address: CONFIG.contractAddress,
+        functionName: 'next_listing_id',
+        args: [],
+      }),
+      5000
+    );
     const total = Math.max(0, Number(nextIdRaw) - 1);
 
     $('statListings').textContent = total;
     $('marketplaceListingCount').textContent = total;
     $('statTxCount').textContent = allActivity.length;
+    simulatorOnline = true;
 
     await renderListings(total);
   } catch (e) {
-    console.warn('marketplace load error:', e);
+    simulatorOnline = false;
+    console.warn('marketplace load error (simulator may be offline):', e.message || e);
+  } finally {
+    isPolling = false;
   }
 }
 
@@ -514,11 +564,14 @@ async function renderListings(total) {
 
 async function fetchListing(id) {
   try {
-    return await client.readContract({
-      address: CONFIG.contractAddress,
-      functionName: 'get_listing',
-      args: [id],
-    });
+    return await withTimeout(
+      client.readContract({
+        address: CONFIG.contractAddress,
+        functionName: 'get_listing',
+        args: [id],
+      }),
+      5000
+    );
   } catch { return null; }
 }
 
